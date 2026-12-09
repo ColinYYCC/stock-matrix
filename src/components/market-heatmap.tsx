@@ -26,7 +26,7 @@ import { heatmapCanvasThemes } from "@/lib/canvas-render";
 import { boardWeightedChange, computeHeatmapLayout, computeLayoutHidingUnreadable } from "@/lib/heatmap-layout";
 import { getMessages } from "@/lib/i18n";
 import { useHeatmapData, tradingRefreshIntervalMs, idleRefreshIntervalMs } from "@/hooks/use-heatmap-data";
-import { useTradingHours } from "@/hooks/use-trading-hours";
+import { useQuoteRefreshWindow, useTradingHours } from "@/hooks/use-trading-hours";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import {
   clampOffset,
@@ -269,15 +269,17 @@ export function MarketHeatmap({ locale }: { locale: Locale }) {
   }, []);
 
   // ============ 数据收发 ============
-  // 交易时段 60 秒刷新，非交易时段 5 分钟低频刷新；非交易时段仍保持轮询，
-  // 确保 fallback 数据被及时替换为实时数据。
+  // 交易时段 60 秒刷新，盘前/午休 5 分钟低频刷新；收盘后到下个交易日 09:10
+  // 完全停轮询，只显示封存的收盘快照。首屏加载和切换市场/周期仍正常请求。
   // 收发规矩（重试/门闩/新旧仲裁/轮询）集中在 useHeatmapData，组件只消费数据
   const isTrading = useTradingHours();
+  const shouldRefresh = useQuoteRefreshWindow();
   const { treemapData, marketSummaries, loading, error, updatedAt } = useHeatmapData({
     market,
     period,
     urlReady,
     pollIntervalMs: isTrading ? tradingRefreshIntervalMs : idleRefreshIntervalMs,
+    pollingEnabled: shouldRefresh,
     loadErrorMessage: messages.errorLoad,
     onReloadStart: useCallback(() => {
       setHoveredStockCode(null);

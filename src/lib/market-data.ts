@@ -13,7 +13,7 @@
 import fallbackMarketSnapshot from "@/lib/data/stocks-fallback.json";
 import indexConstituents from "@/lib/data/index-constituents.json";
 import { summarizeStocks, weightedAverageChange } from "@/lib/market-stats";
-import { CST_OFFSET_MS, shouldSealSnapshot } from "@/lib/trading-hours";
+import { CST_OFFSET_MS, shouldRefreshQuotes, shouldSealSnapshot } from "@/lib/trading-hours";
 import {
   discoverStocks,
   baselineStocks,
@@ -201,31 +201,21 @@ const zza500Set = new Set(constituentsSeed.zza500);
 // ============ 模块级缓存 ============
 
 let hasLoggedFallbackWarning = false;
-/** 各缓存工厂注册的清理函数，跨日解锁时统一调用 */
+/** 各缓存工厂注册的清理函数，09:10 解锁时统一调用 */
 const marketCacheClearers: Array<() => void> = [];
 
-/** 收盘数据锁定标记：已收盘且缓存快照本身来自收盘之后（shouldSealSnapshot 判定），就锁定不再刷新 */
+/** 收盘数据锁定标记：封存后不再回源，直到下个交易日 09:10 才解锁 */
 let isMarketClosedAndLocked = false;
-let lockDateString = ""; // 记录锁定时的日期，用于次日自动解锁
 
-/** 标记收盘锁定状态（在多处调用，逻辑完全一致） */
+/** 标记收盘锁定状态 */
 function applyMarketCloseLock(): void {
   isMarketClosedAndLocked = true;
-  const cst = new Date(Date.now() + CST_OFFSET_MS);
-  lockDateString = `${cst.getUTCFullYear()}-${cst.getUTCMonth() + 1}-${cst.getUTCDate()}`;
 }
 
-/** 检查是否需要解锁（次日开盘前自动解锁） */
-function checkAndResetLockIfNewDay(): void {
-  const now = new Date();
-  const cst = new Date(now.getTime() + CST_OFFSET_MS);
-  const currentDateString = `${cst.getUTCFullYear()}-${cst.getUTCMonth() + 1}-${cst.getUTCDate()}`;
-
-  // 如果日期变了，重置锁定状态
-  if (isMarketClosedAndLocked && lockDateString && lockDateString !== currentDateString) {
+/** 到开盘前 20 分钟（09:10）自动解锁，清空封存快照，让新一天的行情进来 */
+function checkAndUnlockForNewSession(): void {
+  if (isMarketClosedAndLocked && shouldRefreshQuotes()) {
     isMarketClosedAndLocked = false;
-    lockDateString = "";
-    // 清除缓存，确保第二天获取最新数据
     for (const clearCache of marketCacheClearers) {
       clearCache();
     }
@@ -840,8 +830,8 @@ async function fetchSummaryFromRemote(): Promise<MarketSummarySnapshot> {
 
 /**
  * 通用行情缓存读取器（审计 A9：原三个 getter 约 45 行逐字重复，收敛为一个工厂）。
- * 流程：跨日解锁 → 收盘锁 → TTL 内直接返回 → Promise 去重 → 失败回退旧缓存。
- * 收盘锁命中后不再发任何请求，直到 checkAndResetLockIfNewDay 跨日清缓存。
+ * 流程：开盘前解锁 → 收盘锁 → TTL 内直接返回 → Promise 去重 → 失败回退旧缓存。
+ * 收盘锁命中后不再发任何请求，直到 checkAndUnlockForNewSession 在 09:10 清缓存。
  */
 function createMarketCache<T extends { timestamp: number }, Args extends unknown[]>(
   fetcher: (...args: Args) => Promise<T>,
@@ -850,7 +840,7 @@ function createMarketCache<T extends { timestamp: number }, Args extends unknown
   let cache: T | null = null;
   let pending: Promise<T> | null = null;
 
-  // 注册清理函数，供跨日解锁时统一清空
+  // 注册清理函数，供 09:10 解锁时统一清空
   marketCacheClearers.push(() => {
     cache = null;
   });
@@ -858,10 +848,10 @@ function createMarketCache<T extends { timestamp: number }, Args extends unknown
   return async function getCached(...args: Args): Promise<T> {
     const now = Date.now();
 
-    // 先检查是否需要跨日解锁
-    checkAndResetLockIfNewDay();
+    // 先检查是否到了 09:10，该解锁新一天的行情了
+    checkAndUnlockForNewSession();
 
-    // 收盘后锁定机制：已收盘且已有有效缓存，直接返回缓存数据
+    // 收盘后锁定机制：已封存且已有有效缓存，直接返回缓存数据
     if (isMarketClosedAndLocked && cache) {
       return cache;
     }
@@ -885,8 +875,10 @@ function createMarketCache<T extends { timestamp: number }, Args extends unknown
     pending = fetcher(...args)
       .then((snapshot) => {
         cache = snapshot;
-        // 快照时间戳就是本次取数时刻；收盘后（封存线之后）取到的快照自然含收盘价，可封存
-        if (shouldSealSnapshot(snapshot.timestamp) && !isMarketClosedAndLocked) {
+        // 收盘静默期拉到的就是最后一份行情（含收盘价），立刻封存，后面不再回源。
+        // 内置 JSON 快照是 Actions 早上拉的盘中价，不能拿来冒充收盘价，所以冷启动
+        // 也必须允许回源一次。15:00–15:01 之间仍走封存线判断，等真正含收盘价才封。
+        if ((!shouldRefreshQuotes() || shouldSealSnapshot(snapshot.timestamp)) && !isMarketClosedAndLocked) {
           applyMarketCloseLock();
         }
         return snapshot;

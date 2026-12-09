@@ -9,9 +9,8 @@ import { useEffect } from "react";
  * @param intervalMs 轮询间隔（毫秒）。可动态变化（如交易时段 60s、非交易时段 60s），
  *                   变化时自动重启定时器。刷新时刻对齐到系统时钟的整数刻度
  *                   （60 秒就是 10:01:00、10:02:00…），不是从打开页面起随便数 60 秒。
- * @param enabled 是否启用定时轮询（默认 true）。设为 false 时不启动定时器。
- *                注意：无论 enabled 是否为 true，用户切回页面时都会立即执行一次 task，
- *                确保返回页面时数据是最新的。
+ * @param enabled 是否启用轮询（默认 true）。设为 false 时不启动定时器，
+ *                切回页面也不再刷新；首屏那次由 immediate 单独控制。
  * @param immediate 挂载时是否立刻执行一次 task（默认 true）。当调用方已有独立的
  *                  首屏加载逻辑时传 false，避免首屏同一份数据被下载两遍。
  */
@@ -62,9 +61,8 @@ export function usePollWhileVisible(
       if (document.hidden) {
         stop();
       } else {
-        // 用户切回页面：无论如何先刷新一次数据
-        run();
-        // 只有 enabled 时才启动定时轮询
+        // 静默期（enabled=false）切回页面也不刷新，避免收盘后继续拉取
+        if (enabled) run();
         start();
       }
     };
@@ -74,8 +72,7 @@ export function usePollWhileVisible(
       if (immediate) run();
       start();
     }
-    // 无论 enabled 是否为 true，都要监听 visibilitychange
-    // 这样用户切回页面时总能刷新一次数据
+    // 监听 visibilitychange：页面不可见时停表，可见时按 enabled 决定是否刷新
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {

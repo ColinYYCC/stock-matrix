@@ -13,7 +13,7 @@ import {
 
 /** 交易时段轮询间隔：60 秒 */
 export const tradingRefreshIntervalMs = 60_000;
-/** 非交易时段轮询间隔：5 分钟（行情不会变化，低频刷新即可，主要避免 fallback 数据长期停留） */
+/** 允许拉取但非交易时段（盘前、午休）的轮询间隔：5 分钟 */
 export const idleRefreshIntervalMs = 300_000;
 
 /** 热力图数据收发钩子返回的数据与状态 */
@@ -31,7 +31,8 @@ type HeatmapData = {
  *
  * 规矩清单：
  * - 首次加载 / 切换市场或周期：重试 2 次（指数退避），仍失败才报错
- * - 交易时段 60 秒 / 非交易时段 5 分钟轮询（页面不可见时暂停，切回先刷一次）
+ * - 交易时段 60 秒 / 盘前午休 5 分钟轮询；收盘后到下个交易日 09:10 完全停轮询
+ *   （页面不可见时暂停；静默期切回页面也不刷新，首屏加载仍正常）
  * - 新旧仲裁：旧 updatedAt 不覆盖新数据（防止 CDN 返回的 fallback 覆盖实时数据）
  * - URL 门闩：urlReady 之前不发任何请求（避免分享链接冷启动用默认参数白拉）
  * - 503 = fallback 数据，可接受；502+ 才算失败
@@ -43,12 +44,14 @@ export function useHeatmapData(options: {
   urlReady: boolean;
   /** 轮询间隔（毫秒），由调用方按交易时段算好传入 */
   pollIntervalMs: number;
+  /** 是否允许轮询：收盘后到下个交易日 09:10 为 false，首屏加载不受影响 */
+  pollingEnabled: boolean;
   /** 拉取失败的报错文案 */
   loadErrorMessage: string;
   /** 首次加载开始时回调（切换市场/周期后组件用来清空 hover/选中状态） */
   onReloadStart?: () => void;
 }): HeatmapData {
-  const { market, period, urlReady, pollIntervalMs, loadErrorMessage, onReloadStart } = options;
+  const { market, period, urlReady, pollIntervalMs, pollingEnabled, loadErrorMessage, onReloadStart } = options;
 
   const [treemapData, setTreemapData] = useState<TreemapResponse | null>(null);
   const [marketSummaries, setMarketSummaries] = useState<Partial<Record<MarketKey, MarketSummary>>>({});
@@ -166,7 +169,7 @@ export function useHeatmapData(options: {
       }
     }, [market, period, urlReady]),
     pollIntervalMs,
-    true,
+    pollingEnabled,
     // 挂载不立刻执行：上面已有专门的首屏加载 effect，否则首屏同一份 1MB 数据会下两遍
     false,
   );
@@ -183,6 +186,7 @@ export function useHeatmapData(options: {
       }
     }, [fetchMarketSummaries, period, urlReady]),
     pollIntervalMs,
+    pollingEnabled,
   );
 
   return { treemapData, marketSummaries, loading, error, updatedAt };

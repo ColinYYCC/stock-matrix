@@ -21,6 +21,10 @@ const MORNING_END = 11 * 60 + 30;
 const AFTERNOON_START = 13 * 60;
 /** 下午收盘 15:00 → 900 分钟 */
 const AFTERNOON_END = 15 * 60;
+/** 开盘前 20 分钟开始恢复拉取：09:30 - 20 = 09:10 → 550 分钟 */
+const PRE_OPEN_REFRESH = 9 * 60 + 10;
+/** 封存线 15:01：收盘后留 1 分钟给上游推送收盘价，与 shouldSealSnapshot 一致 */
+const SEAL_LINE = AFTERNOON_END + 1;
 
 /**
  * 判断给定时间是否处于 A 股交易时段。
@@ -54,6 +58,31 @@ export function isTradingHours(now: Date = new Date()): boolean {
   return false;
 }
 
+// ============ 行情拉取窗口 ============
+
+/**
+ * 当前是否允许回源拉取实时行情。
+ *
+ * 工作日 09:10–15:01 允许，其余时间（收盘后、夜间、周末）一律不允许。
+ * 前端拿它停掉轮询，服务端拿它守住封存：收盘后到下一个交易日 09:10 之间
+ * 只返回已封存的快照，不再向上游发请求。
+ *
+ * 上限取 15:01 而不是 15:00，是为了让 14:57–15:00 集合竞价期间的最后一次
+ * 请求拿到真正的收盘价；15:01 之后由封存线接手（见 shouldSealSnapshot）。
+ * 法定节假日未维护日历表，沿用 isTradingHours 的已知限制。
+ *
+ * @param now 当前时间，默认 new Date()
+ * @returns true = 可以拉取，false = 静默期
+ */
+export function shouldRefreshQuotes(now: Date = new Date()): boolean {
+  const cst = new Date(now.getTime() + CST_OFFSET_MS);
+  const dayOfWeek = cst.getUTCDay();
+  if (dayOfWeek === 0 || dayOfWeek === 6) return false;
+
+  const timeMinutes = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+  return timeMinutes >= PRE_OPEN_REFRESH && timeMinutes < SEAL_LINE;
+}
+
 // ============ 收盘封存时间判定 ============
 
 /**
@@ -71,7 +100,7 @@ function latestSealableTimestamp(now: Date = new Date()): number {
 }
 
 /**
- * 收盘后能否把缓存快照封存（不再刷新，直到次日跨日解锁）。
+ * 收盘后能否把缓存快照封存（不再刷新，直到下个交易日 09:10 解锁）。
  *
  * 必须同时满足两个条件：
  * 1. 现在已过收盘（交易日 15:00 之后，或周末）；

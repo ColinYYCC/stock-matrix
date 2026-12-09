@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { shouldSealSnapshot } from "@/lib/trading-hours";
+import { shouldRefreshQuotes, shouldSealSnapshot } from "@/lib/trading-hours";
 
 /**
  * 构造一个北京时间时刻：参数按北京时间理解，内部减 8 小时得到 UTC 时间戳。
@@ -9,6 +9,35 @@ import { shouldSealSnapshot } from "@/lib/trading-hours";
 function cstMoment(year: number, month: number, day: number, hour: number, minute = 0, second = 0): Date {
   return new Date(Date.UTC(year, month - 1, day, hour - 8, minute, second));
 }
+
+describe("shouldRefreshQuotes 行情拉取窗口", () => {
+  it("09:09 仍在静默期，09:10 起恢复拉取", () => {
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 9, 9))).toBe(false);
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 9, 10))).toBe(true);
+  });
+
+  it("交易时段允许拉取，15:01 起进入静默期", () => {
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 10, 0))).toBe(true);
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 15, 0, 59))).toBe(true);
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 15, 1))).toBe(false);
+  });
+
+  it("午休仍在拉取窗口内，只是轮询间隔变长", () => {
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 12, 0))).toBe(true);
+  });
+
+  it("夜间静默", () => {
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 0, 30))).toBe(false);
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 20, 0))).toBe(false);
+  });
+
+  it("周末全天静默，直到下周一 09:10", () => {
+    expect(shouldRefreshQuotes(cstMoment(2026, 10, 31, 10, 0))).toBe(false);
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 1, 20, 0))).toBe(false);
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 9, 9))).toBe(false);
+    expect(shouldRefreshQuotes(cstMoment(2026, 11, 2, 9, 10))).toBe(true);
+  });
+});
 
 /**
  * 收盘封存判定（问题 1 的回归测试）：

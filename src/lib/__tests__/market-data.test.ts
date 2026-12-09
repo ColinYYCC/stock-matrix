@@ -4,7 +4,7 @@
  * 回放 2026-10-29 修复的完整生产场景：服务实例在集合竞价开始前（14:59）就有
  * 热缓存，收盘后（15:05）再来请求——旧代码会把竞价前的旧快照永久锁死，
  * 收盘价直到次日开盘都进不来。修复后：必须再回源一次拿到收盘价，之后才
- * 允许封存；跨日自动解锁。
+ * 允许封存；周末继续封存，到下个交易日 09:10 才解锁。
  *
  * 走公共 API getTreemapData 验证（不测内部函数），mock 掉网络层与股票发现层，
  * 假时钟只伪造 Date（推进收盘时间线，不碰真实定时器）。
@@ -36,11 +36,13 @@ function cstMoment(year: number, month: number, day: number, hour: number, minut
   return new Date(Date.UTC(year, month - 1, day, hour - 8, minute, second));
 }
 
-// 时间线前提：2026-10-30 是周五，2026-10-31 是周六
+// 时间线前提：2026-10-30 是周五，10-31 周六，11-01 周日，11-02 周一
 const FRIDAY_BEFORE_CLOSE = cstMoment(2026, 10, 30, 14, 59, 0);
 const FRIDAY_AFTER_CLOSE = cstMoment(2026, 10, 30, 15, 5, 0);
 const FRIDAY_SEALED = cstMoment(2026, 10, 30, 15, 6, 0);
 const SATURDAY_MORNING = cstMoment(2026, 10, 31, 10, 0, 0);
+const MONDAY_BEFORE_REFRESH = cstMoment(2026, 11, 2, 9, 9, 0);
+const MONDAY_REFRESH = cstMoment(2026, 11, 2, 9, 10, 0);
 
 /** 东方财富指数行情（7 个市场全覆盖，满足 75% 完整性校验） */
 function eastmoneyIndexPayload() {
@@ -141,7 +143,7 @@ describe("收盘封存（getTreemapData 集成回归）", () => {
     vi.restoreAllMocks();
   });
 
-  it("热缓存停在竞价前：收盘后必须再回源拿收盘价，之后才封存，跨日解锁", async () => {
+  it("热缓存停在竞价前：收盘后必须再回源拿收盘价，封存到下个交易日 09:10 才解锁", async () => {
     const { fetchMock, getQuotesCallCount } = makeFetchRouter();
     vi.stubGlobal("fetch", fetchMock);
 
@@ -164,9 +166,36 @@ describe("收盘封存（getTreemapData 集成回归）", () => {
     expect(getQuotesCallCount()).toBe(2);
     expect(findStockChangePct(data, "600519.SH")).toBeCloseTo(3.38);
 
-    // ④ 周六 10:00：跨日解锁清空缓存，恢复回源
+    // ④ 周六 10:00：周末仍封存，不回源（旧代码半夜 00:00 就解锁了）
     vi.setSystemTime(SATURDAY_MORNING);
     data = await getTreemapData("all", "day");
+    expect(getQuotesCallCount()).toBe(2);
+
+    // ⑤ 周一 09:09：还差一分钟到恢复时刻，继续封存
+    vi.setSystemTime(MONDAY_BEFORE_REFRESH);
+    data = await getTreemapData("all", "day");
+    expect(getQuotesCallCount()).toBe(2);
+
+    // ⑥ 周一 09:10：开盘前 20 分钟解锁，清空缓存恢复回源
+    vi.setSystemTime(MONDAY_REFRESH);
+    data = await getTreemapData("all", "day");
     expect(getQuotesCallCount()).toBe(3);
+  });
+
+  it("静默期冷启动：回源一次拿最后行情后立即封存，后续不再回源", async () => {
+    // 换一份全新的模块状态，模拟 Vercel 冷启动（没有上一轮封存缓存）
+    vi.resetModules();
+    const { getTreemapData: getFreshTreemapData } = await import("@/lib/market-data");
+    const { fetchMock, getQuotesCallCount } = makeFetchRouter();
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 内置 JSON 是早上的盘中价，冷启动必须回源一次才拿得到收盘价
+    vi.setSystemTime(MONDAY_BEFORE_REFRESH);
+    const data = await getFreshTreemapData("all", "day");
+    expect(getQuotesCallCount()).toBe(1);
+    expect(data.source).toBe("direct");
+
+    await getFreshTreemapData("all", "day");
+    expect(getQuotesCallCount()).toBe(1);
   });
 });
