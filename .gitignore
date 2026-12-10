@@ -53,4 +53,7 @@ gen-mockup.py
 
 # CodeBuddy 本地工具数据（记忆、配置、技能，非项目代码）
 .codebuddy/
+
+# MCP 工具（context-mode）运行时自动吐出的会话统计，非项目代码
+.github/context-mode/
   
