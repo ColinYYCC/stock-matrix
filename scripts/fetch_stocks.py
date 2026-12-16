@@ -4,6 +4,8 @@
 两步独立执行，互不影响：
   步骤 1（核心）：用东方财富 clist 分页接口获取全 A 股列表（自动发现新股）+ 更新价格
            同时通过 f100（申万二级行业）做纯行业分类，映射到大板块
+           东方财富对 GitHub 海外 IP 间歇性返回 502/断连，主源失败时自动降级到
+           新浪全量列表 → 腾讯行情（两个备用源无行业字段，沿用旧分类）
   步骤 2（辅助）：用分类结果更新 subboards.json，用 AKShare 更新成分股（失败不影响步骤 1）
 
 纯行业分类逻辑：
@@ -26,7 +28,7 @@ import json
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
@@ -43,7 +45,10 @@ EASTMONEY_CLIST_PATH = "/api/qt/clist/get"
 EASTMONEY_ASHARES_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 EASTMONEY_PAGE_SIZE = 100
 EASTMONEY_CONCURRENCY = 4
-EASTMONEY_MAX_ATTEMPTS = 4
+# 5 个主机都要轮到（原来写死 4，push2.eastmoney.com 从未被尝试）
+EASTMONEY_MAX_ATTEMPTS = len(EASTMONEY_CLIST_HOSTS)
+# 单个数据源整阶段最长等待秒数，超时立即降级到下一个源，避免卡死整条任务
+EASTMONEY_STAGE_TIMEOUT = 90
 
 # 请求字段：f100=申万二级行业（用于纯行业分类）
 EASTMONEY_FIELDS = "f2,f3,f6,f12,f13,f14,f18,f20,f21,f24,f25,f100,f109,f110,f124"
@@ -56,6 +61,28 @@ EASTMONEY_HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; StockMatrix/1.0)",
     "Accept": "application/json, text/plain, */*",
 }
+
+# ============ 备用源配置：新浪全量列表 / 腾讯行情 ============
+SINA_API_BASE = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php"
+SINA_HEADERS = {
+    "Referer": "https://finance.sina.com.cn/",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+    ),
+}
+SINA_PAGE_SIZE = 100
+SINA_MAX_ATTEMPTS = 4
+SINA_STAGE_TIMEOUT = 90
+
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
+TENCENT_HEADERS = {
+    "Referer": "https://gu.qq.com/",
+    "User-Agent": SINA_HEADERS["User-Agent"],
+}
+TENCENT_BATCH_SIZE = 60
+TENCENT_MAX_ATTEMPTS = 3
+TENCENT_STAGE_TIMEOUT = 90
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "src", "lib", "data")
 FALLBACK_PATH = os.path.join(DATA_DIR, "stocks-fallback.json")
@@ -270,10 +297,12 @@ ROBOT_STOCKS = {
 
 # ============ 步骤 1：东方财富 clist 分页接口 ============
 
-def fetch_clist_page(page_num, max_retries=EASTMONEY_MAX_ATTEMPTS):
-    """拉取 clist 接口的一页数据，带多主机轮换重试"""
+def fetch_clist_page(page_num, max_retries=EASTMONEY_MAX_ATTEMPTS, deadline=None):
+    """拉取 clist 接口的一页数据，带多主机轮换重试；deadline 限制整阶段耗时"""
     last_error = None
     for attempt in range(1, max_retries + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         host = EASTMONEY_CLIST_HOSTS[(attempt - 1) % len(EASTMONEY_CLIST_HOSTS)]
         url = (
             f"https://{host}{EASTMONEY_CLIST_PATH}"
@@ -282,8 +311,11 @@ def fetch_clist_page(page_num, max_retries=EASTMONEY_MAX_ATTEMPTS):
             f"&fs={EASTMONEY_ASHARES_FS}&fields={EASTMONEY_FIELDS}"
         )
         try:
+            timeout = EASTMONEY_TIMEOUT
+            if deadline is not None:
+                timeout = max(1.0, min(timeout, deadline - time.monotonic()))
             req = Request(url, headers=EASTMONEY_HEADERS)
-            resp = urlopen(req, timeout=EASTMONEY_TIMEOUT)
+            resp = urlopen(req, timeout=timeout)
             if resp.status != 200:
                 raise RuntimeError(f"HTTP {resp.status}")
             payload = json.loads(resp.read().decode("utf-8"))
@@ -295,6 +327,9 @@ def fetch_clist_page(page_num, max_retries=EASTMONEY_MAX_ATTEMPTS):
             last_error = e
             wait_ms = 120 * attempt * attempt
             if attempt < max_retries:
+                if deadline is not None and time.monotonic() + wait_ms / 1000.0 >= deadline:
+                    log(f"  第 {page_num} 页拉取超出时间预算，停止重试")
+                    break
                 log(f"  第 {page_num} 页第 {attempt}/{max_retries} 次失败 ({host}): {e}，{wait_ms}ms 后重试...")
                 time.sleep(wait_ms / 1000.0)
     if last_error:
@@ -303,9 +338,10 @@ def fetch_clist_page(page_num, max_retries=EASTMONEY_MAX_ATTEMPTS):
 
 
 def fetch_all_stocks_clist():
-    """用 clist 分页接口获取全 A 股列表，4 并发"""
+    """用 clist 分页接口获取全 A 股列表，4 并发；超时或任意一页失败即整体放弃，交给备用源"""
+    deadline = time.monotonic() + EASTMONEY_STAGE_TIMEOUT
     log("  正在拉取第一页以获取总数...")
-    first_payload = fetch_clist_page(1)
+    first_payload = fetch_clist_page(1, deadline=deadline)
     total = (first_payload.get("data") or {}).get("total", 0)
     if not total or total <= 0:
         raise RuntimeError(f"clist 返回的 total 无效: {total}")
@@ -318,28 +354,30 @@ def fetch_all_stocks_clist():
 
     if page_count > 1:
         page_numbers = list(range(2, page_count + 1))
-
-        with ThreadPoolExecutor(max_workers=EASTMONEY_CONCURRENCY) as executor:
-            future_to_page = {
-                executor.submit(fetch_clist_page, page): page
-                for page in page_numbers
-            }
-            for future in as_completed(future_to_page):
+        executor = ThreadPoolExecutor(max_workers=EASTMONEY_CONCURRENCY)
+        future_to_page = {
+            executor.submit(fetch_clist_page, page, EASTMONEY_MAX_ATTEMPTS, deadline): page
+            for page in page_numbers
+        }
+        try:
+            done, not_done = wait(future_to_page, timeout=max(0.0, deadline - time.monotonic()))
+            for future in done:
                 page = future_to_page[future]
                 try:
                     payload = future.result()
                     all_payloads.append(payload)
-                    log(f"    第 {page}/{page_count} 页: ✅")
                 except Exception as e:
                     log(f"    第 {page}/{page_count} 页: ❌ {e}")
+            for future in not_done:
+                future.cancel()
+                log(f"    第 {future_to_page[future]}/{page_count} 页: ❌ 超过 {EASTMONEY_STAGE_TIMEOUT}s 时间预算")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     successful = len(all_payloads)
     log(f"  成功获取 {successful}/{page_count} 页")
-
-    if successful == 0:
-        raise RuntimeError("所有页都拉取失败")
-    if successful < page_count * 0.8:
-        raise RuntimeError(f"页数不完整: {successful}/{page_count}（需要 >= 80%）")
+    if successful < page_count:
+        raise RuntimeError(f"页数不完整: {successful}/{page_count}（需全部页面，缺页改用备用源）")
 
     return all_payloads
 
@@ -436,6 +474,312 @@ def parse_clist_stocks(payloads):
     return stocks
 
 
+# ============ 备用源 1：新浪全量列表 ============
+
+def fetch_sina_page(page_num, max_retries=SINA_MAX_ATTEMPTS, deadline=None):
+    """拉取新浪 A 股列表的一页，带重试；deadline 限制整阶段耗时"""
+    last_error = None
+    url = (
+        f"{SINA_API_BASE}/Market_Center.getHQNodeData"
+        f"?page={page_num}&num={SINA_PAGE_SIZE}&sort=symbol&asc=1&node=hs_a&_s_r_a=page"
+    )
+    for attempt in range(1, max_retries + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        try:
+            timeout = EASTMONEY_TIMEOUT
+            if deadline is not None:
+                timeout = max(1.0, min(timeout, deadline - time.monotonic()))
+            req = Request(url, headers=SINA_HEADERS)
+            resp = urlopen(req, timeout=timeout)
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            payload = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(payload, list):
+                raise RuntimeError("payload invalid: 非数组")
+            return payload
+        except Exception as e:
+            last_error = e
+            wait_ms = 240 * attempt * attempt
+            if attempt < max_retries:
+                if deadline is not None and time.monotonic() + wait_ms / 1000.0 >= deadline:
+                    log(f"  新浪第 {page_num} 页拉取超出时间预算，停止重试")
+                    break
+                log(f"  新浪第 {page_num} 页第 {attempt}/{max_retries} 次失败: {e}，{wait_ms}ms 后重试...")
+                time.sleep(wait_ms / 1000.0)
+    raise RuntimeError(f"新浪第 {page_num} 页拉取失败: {last_error}")
+
+
+def fetch_all_stocks_sina():
+    """用新浪行情列表接口获取全 A 股（含北交所），4 并发；任意一页失败即整体放弃，交给下一备用源"""
+    deadline = time.monotonic() + SINA_STAGE_TIMEOUT
+    count_url = f"{SINA_API_BASE}/Market_Center.getHQNodeStockCount?node=hs_a"
+    total = 0
+    last_error = None
+    for attempt in range(1, SINA_MAX_ATTEMPTS + 1):
+        if time.monotonic() >= deadline:
+            break
+        try:
+            timeout = max(1.0, min(EASTMONEY_TIMEOUT, deadline - time.monotonic()))
+            req = Request(count_url, headers=SINA_HEADERS)
+            resp = urlopen(req, timeout=timeout)
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            total = int(json.loads(resp.read().decode("utf-8")))
+            break
+        except Exception as e:
+            last_error = e
+            if attempt < SINA_MAX_ATTEMPTS and time.monotonic() + 0.5 * attempt < deadline:
+                time.sleep(0.5 * attempt)
+    if total <= 0:
+        raise RuntimeError(f"新浪总数接口失败: {last_error}")
+
+    page_count = max(1, -(-total // SINA_PAGE_SIZE))
+    log(f"  新浪接口: 共 {total} 只，分 {page_count} 页（{EASTMONEY_CONCURRENCY} 并发）...")
+
+    all_rows = []
+    successful = 0
+    executor = ThreadPoolExecutor(max_workers=EASTMONEY_CONCURRENCY)
+    future_to_page = {
+        executor.submit(fetch_sina_page, page, SINA_MAX_ATTEMPTS, deadline): page
+        for page in range(1, page_count + 1)
+    }
+    try:
+        done, not_done = wait(future_to_page, timeout=max(0.0, deadline - time.monotonic()))
+        for future in done:
+            page = future_to_page[future]
+            try:
+                all_rows.extend(future.result())
+                successful += 1
+            except Exception as e:
+                log(f"    新浪第 {page}/{page_count} 页: ❌ {e}")
+        for future in not_done:
+            future.cancel()
+            log(f"    新浪第 {future_to_page[future]}/{page_count} 页: ❌ 超过 {SINA_STAGE_TIMEOUT}s 时间预算")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    log(f"  新浪成功获取 {successful}/{page_count} 页，共 {len(all_rows)} 条")
+    if successful < page_count:
+        raise RuntimeError(f"新浪页数不完整: {successful}/{page_count}（需全部页面）")
+    return all_rows
+
+
+def parse_sina_stocks(rows):
+    """解析新浪列表（mktcap/nmc 单位万元）为程序统一结构；新浪无申万行业，留空沿用旧分类"""
+    stocks = []
+    seen_codes = set()
+    for row in rows:
+        symbol = str(row.get("symbol", "")).strip().lower()
+        code_raw = str(row.get("code", "")).strip() or symbol[2:]
+        if not code_raw:
+            continue
+
+        prefix = symbol[:2]
+        if prefix == "sh":
+            exchange = "SH"
+        elif prefix == "bj":
+            exchange = "BJ"
+        elif prefix == "sz":
+            exchange = "SZ"
+        elif code_raw.startswith(("4", "8", "9")):
+            exchange = "BJ"
+        else:
+            exchange = "SZ"
+
+        full_code = f"{code_raw}.{exchange}"
+        if full_code in seen_codes:
+            continue
+        seen_codes.add(full_code)
+
+        price = _safe_float(row.get("trade"))
+        if price <= 0:
+            continue
+        name = clean_name(str(row.get("name", "")).strip())
+        if not name:
+            continue
+
+        board_name = "其他"
+        if full_code in STOCK_OVERRIDE:
+            board_name = STOCK_OVERRIDE[full_code][0]
+
+        stocks.append({
+            "code": full_code,
+            "exchange": exchange,
+            "name": name,
+            "price": price,
+            "changePct": _safe_float(row.get("changepercent")),
+            "totalMarketCap": _safe_float(row.get("mktcap")) * 10000,
+            "floatMarketCap": _safe_float(row.get("nmc")) * 10000,
+            "rawIndustry": "",
+            "boardName": board_name,
+        })
+    return stocks
+
+
+# ============ 备用源 2：腾讯行情（只刷新现有名单） ============
+
+def fetch_tencent_batch(symbols, max_retries=TENCENT_MAX_ATTEMPTS, deadline=None):
+    """拉取一批腾讯行情文本（GBK 编码，~ 分隔字段）"""
+    last_error = None
+    url = TENCENT_QUOTE_URL + ",".join(symbols)
+    for attempt in range(1, max_retries + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        try:
+            timeout = EASTMONEY_TIMEOUT
+            if deadline is not None:
+                timeout = max(1.0, min(timeout, deadline - time.monotonic()))
+            req = Request(url, headers=TENCENT_HEADERS)
+            resp = urlopen(req, timeout=timeout)
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            text = resp.read().decode("gbk", errors="replace")
+            if "v_" not in text:
+                raise RuntimeError("payload invalid: 无行情数据")
+            return text
+        except Exception as e:
+            last_error = e
+            if attempt < max_retries:
+                if deadline is not None and time.monotonic() + 0.4 * attempt >= deadline:
+                    break
+                time.sleep(0.4 * attempt)
+    raise RuntimeError(f"腾讯批次拉取失败: {last_error}")
+
+
+def parse_tencent_quotes(text):
+    """解析腾讯行情：字段 3=现价 32=涨跌幅% 44=流通市值(亿) 45=总市值(亿)"""
+    stocks = []
+    seen_codes = set()
+    for line in text.split(";"):
+        line = line.strip()
+        if not line.startswith("v_") or "=" not in line:
+            continue
+        head, _, body = line.partition("=")
+        symbol = head[2:].strip()
+        parts = body.strip().strip('"').split("~")
+        if len(parts) < 46:
+            continue
+        code_raw = parts[2].strip()
+        exchange = {"sh": "SH", "sz": "SZ", "bj": "BJ"}.get(symbol[:2].lower())
+        if not code_raw or not exchange:
+            continue
+        full_code = f"{code_raw}.{exchange}"
+        if full_code in seen_codes:
+            continue
+        seen_codes.add(full_code)
+
+        price = _safe_float(parts[3])
+        name = clean_name(parts[1].strip())
+        if price <= 0 or not name:
+            continue
+
+        board_name = "其他"
+        if full_code in STOCK_OVERRIDE:
+            board_name = STOCK_OVERRIDE[full_code][0]
+
+        stocks.append({
+            "code": full_code,
+            "exchange": exchange,
+            "name": name,
+            "price": price,
+            "changePct": _safe_float(parts[32]),
+            "totalMarketCap": _safe_float(parts[45]) * 1e8,
+            "floatMarketCap": _safe_float(parts[44]) * 1e8,
+            "rawIndustry": "",
+            "boardName": board_name,
+        })
+    return stocks
+
+
+def fetch_all_stocks_tencent(existing_stocks):
+    """用现有名单分批查腾讯行情；无法发现新股"""
+    if not existing_stocks:
+        raise RuntimeError("没有现有股票名单，无法使用腾讯备用源")
+    symbols = []
+    for stock in existing_stocks:
+        code = str(stock.get("code", ""))
+        if "." not in code:
+            continue
+        num, exchange = code.split(".", 1)
+        prefix = exchange.lower()
+        if prefix in ("sh", "sz", "bj"):
+            symbols.append(f"{prefix}{num}")
+    if not symbols:
+        raise RuntimeError("现有股票名单为空，无法使用腾讯备用源")
+
+    batches = [
+        symbols[i:i + TENCENT_BATCH_SIZE]
+        for i in range(0, len(symbols), TENCENT_BATCH_SIZE)
+    ]
+    log(f"  腾讯接口: {len(symbols)} 只，分 {len(batches)} 批...")
+    deadline = time.monotonic() + TENCENT_STAGE_TIMEOUT
+    stocks = []
+    successful = 0
+    executor = ThreadPoolExecutor(max_workers=EASTMONEY_CONCURRENCY)
+    future_to_batch = {
+        executor.submit(fetch_tencent_batch, batch, TENCENT_MAX_ATTEMPTS, deadline): idx
+        for idx, batch in enumerate(batches)
+    }
+    try:
+        done, not_done = wait(future_to_batch, timeout=max(0.0, deadline - time.monotonic()))
+        for future in done:
+            try:
+                stocks.extend(parse_tencent_quotes(future.result()))
+                successful += 1
+            except Exception as e:
+                log(f"    腾讯批次拉取失败: {e}")
+        for future in not_done:
+            future.cancel()
+        if not_done:
+            log(f"    腾讯有 {len(not_done)} 批超过 {TENCENT_STAGE_TIMEOUT}s 时间预算")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    log(f"  腾讯成功获取 {successful}/{len(batches)} 批，解析出 {len(stocks)} 只")
+    if successful == 0:
+        raise RuntimeError("腾讯所有批次都拉取失败")
+    if successful < len(batches) * 0.8:
+        raise RuntimeError(f"腾讯批次不完整: {successful}/{len(batches)}（需要 >= 80%）")
+    return stocks
+
+
+def fetch_stocks_with_fallback(existing_data):
+    """按 东方财富 → 新浪 → 腾讯 顺序尝试，返回 (股票列表, 数据源名)"""
+    errors = []
+
+    try:
+        stocks = parse_clist_stocks(fetch_all_stocks_clist())
+        if stocks:
+            return stocks, "eastmoney"
+        errors.append("东方财富解析结果为空")
+    except Exception as e:
+        log(f"  ⚠ 东方财富主源失败: {e}")
+        errors.append(str(e))
+
+    try:
+        stocks = parse_sina_stocks(fetch_all_stocks_sina())
+        if stocks:
+            log("  ↪ 已切换到新浪备用源（行业沿用现有分类）")
+            return stocks, "sina"
+        errors.append("新浪解析结果为空")
+    except Exception as e:
+        log(f"  ⚠ 新浪备用源失败: {e}")
+        errors.append(str(e))
+
+    try:
+        stocks = fetch_all_stocks_tencent((existing_data or {}).get("stocks", []))
+        if stocks:
+            log("  ↪ 已切换到腾讯备用源（只刷新现有名单，行业沿用现有分类）")
+            return stocks, "tencent"
+        errors.append("腾讯解析结果为空")
+    except Exception as e:
+        log(f"  ⚠ 腾讯备用源失败: {e}")
+        errors.append(str(e))
+
+    raise RuntimeError("所有行情数据源均失败: " + " | ".join(errors))
+
+
 def load_subboards():
     """读取现有 subboards.json"""
     if not os.path.exists(SUBBOARDS_PATH):
@@ -493,7 +837,7 @@ def merge_with_existing(new_stocks, existing_data):
             log(f"  🆕 发现新股: {stock['code']} {stock['name']} 价格={stock['price']}{info}")
 
     total = len(new_stocks)
-    log(f"  纯行业分类: {industry_assigned}/{total} 只 ({industry_assigned/total*100:.1f}%)")
+    log(f"  行业映射命中: {industry_assigned}/{total} 只，其余 {fallback_assigned} 只沿用旧分类/归入其他")
     if new_count > 0:
         log(f"    其中新股: {new_count} 只")
 
@@ -501,7 +845,10 @@ def merge_with_existing(new_stocks, existing_data):
 
 
 def fetch_stock_detail(code):
-    """用东方财富个股接口查询单只股票状态，返回 (name, price, is_suspended) 或 None（退市）"""
+    """用东方财富个股接口查询单只股票状态，返回 (name, price, is_suspended) 或 None（退市）
+
+    网络错误/被拒绝时抛异常，不再把「查不到」当成「退市」。
+    """
     symbol, exchange = code.split(".")
     secid = f"{'1' if exchange == 'SH' else '0'}.{symbol}"
     stock_get_path = "/" + EASTMONEY_STOCK_GET_URL.split("/", 3)[3]
@@ -510,6 +857,7 @@ def fetch_stock_detail(code):
         f"&ut={EASTMONEY_UT}&fltt=2&invt=2"
         f"&fields=f57,f58,f43,f152,f46"
     )
+    last_error = None
     for attempt in range(EASTMONEY_MAX_ATTEMPTS):
         host = EASTMONEY_CLIST_HOSTS[attempt % len(EASTMONEY_CLIST_HOSTS)]
         url_attempt = f"https://{host}{stock_get_path}{query}"
@@ -526,14 +874,38 @@ def fetch_stock_detail(code):
             if price == "-" or price is None:
                 return (name, 0.0, True)
             return (name, float(price), status == 2)
-        except Exception:
+        except Exception as e:
+            last_error = e
             if attempt < EASTMONEY_MAX_ATTEMPTS - 1:
                 time.sleep(0.5 * (attempt + 1))
-    return None
+    raise RuntimeError(f"个股详情查询失败 {code}: {last_error}")
 
 
-def check_suspended_stocks(new_codes, existing_data):
-    """检查旧数据中「旧有新无」的股票是否只是停牌而非退市"""
+def _retained_stock(old_info, name, price):
+    """按旧数据保留一只股票（停牌或备用源未覆盖）"""
+    code = old_info["code"]
+    board_name = old_info.get("boardName", "其他")
+    if code in STOCK_OVERRIDE:
+        board_name = STOCK_OVERRIDE[code][0]
+    return {
+        "code": code,
+        "exchange": old_info.get("exchange", code.split(".")[1]),
+        "name": name,
+        "price": price,
+        "changePct": 0.0,
+        "totalMarketCap": old_info.get("totalMarketCap", 0),
+        "floatMarketCap": old_info.get("floatMarketCap", 0),
+        "rawIndustry": "",
+        "boardName": board_name,
+    }
+
+
+def check_suspended_stocks(new_codes, existing_data, allow_online_check=True):
+    """检查旧数据中「旧有新无」的股票是否只是停牌而非退市。
+
+    备用源模式下不逐个请求东方财富详情接口（同一网络环境同样会被拒），
+    旧有新无的股票一律保留旧数据，避免把停牌股误删。
+    """
     if not existing_data or not existing_data.get("stocks"):
         return []
 
@@ -543,35 +915,31 @@ def check_suspended_stocks(new_codes, existing_data):
     if not missing_codes:
         return []
 
+    if not allow_online_check:
+        log(f"  备用源不在线核对停牌/退市，旧有新无的 {len(missing_codes)} 只保留旧数据")
+        return [
+            _retained_stock(existing_map[c], existing_map[c].get("name", ""), existing_map[c].get("price", 0.0))
+            for c in missing_codes
+        ]
+
     log(f"  检查 {len(missing_codes)} 只旧有新无的股票（可能是停牌或退市）...")
 
     suspended = []
     delisted = []
     for code in missing_codes:
         old_info = existing_map[code]
-        result = fetch_stock_detail(code)
+        try:
+            result = fetch_stock_detail(code)
+        except Exception as e:
+            log(f"    ⚠ 查询 {code} 失败，保留旧数据: {e}")
+            suspended.append(_retained_stock(old_info, old_info.get("name", ""), old_info.get("price", 0.0)))
+            continue
         if result is None:
             delisted.append(code)
         else:
             name, price, is_suspended = result
             log(f"    🔄 停牌保留: {code} {name} (价格={price})")
-            # 停牌股票应用白名单覆盖
-            board_name = old_info.get("boardName", "其他")
-            if code in STOCK_OVERRIDE:
-                board_name = STOCK_OVERRIDE[code][0]
-
-            stock = {
-                "code": code,
-                "exchange": old_info.get("exchange", code.split(".")[1]),
-                "name": name,
-                "price": price,
-                "changePct": 0.0,
-                "totalMarketCap": old_info.get("totalMarketCap", 0),
-                "floatMarketCap": old_info.get("floatMarketCap", 0),
-                "rawIndustry": "",
-                "boardName": board_name,
-            }
-            suspended.append(stock)
+            suspended.append(_retained_stock(old_info, name, price))
 
     if delisted:
         log(f"  🗑 确认退市 {len(delisted)} 只: {', '.join(delisted[:5])}{'...' if len(delisted) > 5 else ''}")
@@ -582,7 +950,7 @@ def check_suspended_stocks(new_codes, existing_data):
 
 
 def update_stock_list():
-    """步骤 1：用 clist 分页接口获取全 A 股列表 + 更新价格 + 纯行业分类"""
+    """步骤 1：获取全 A 股列表 + 更新价格 + 纯行业分类（主源失败自动降级备用源）"""
     log("=== 步骤 1：获取全 A 股列表 + 更新价格 + 纯行业分类 ===")
 
     existing = None
@@ -594,17 +962,16 @@ def update_stock_list():
         except Exception as e:
             log(f"  读取现有文件失败: {e}")
 
-    payloads = fetch_all_stocks_clist()
-    new_stocks = parse_clist_stocks(payloads)
-    log(f"  解析出 {len(new_stocks)} 只股票")
-
-    if not new_stocks:
-        log("  ❌ 没有获取到任何股票数据")
+    try:
+        new_stocks, source = fetch_stocks_with_fallback(existing)
+    except Exception as e:
+        log(f"  ❌ {e}")
         return None
+    log(f"  解析出 {len(new_stocks)} 只股票（数据源: {source}）")
 
     new_codes = {s["code"] for s in new_stocks}
 
-    suspended_stocks = check_suspended_stocks(new_codes, existing)
+    suspended_stocks = check_suspended_stocks(new_codes, existing, allow_online_check=(source == "eastmoney"))
     if suspended_stocks:
         new_stocks.extend(suspended_stocks)
         log(f"  加上停牌股票后共 {len(new_stocks)} 只")
